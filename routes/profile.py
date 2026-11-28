@@ -84,7 +84,7 @@ async def get_nearby_profiles(
     summary="Find similar profiles",
     description=(
         "Returns similar profiles for a given profile ID based on opposite gender, "
-        "compatible height range, compatible birth date range, and matching marriage type."
+        "partner preferences (age, height, branch) or compatible defaults, and matching marriage type."
     )
 )
 async def get_similar_profiles(
@@ -100,12 +100,50 @@ async def get_similar_profiles(
         ge=1,
         le=100
     ),
+    min_age: Optional[int] = Query(
+        None,
+        description="Preferred minimum partner age in years",
+        ge=18,
+        le=80
+    ),
+    max_age: Optional[int] = Query(
+        None,
+        description="Preferred maximum partner age in years",
+        ge=18,
+        le=80
+    ),
+    min_height_cm: Optional[int] = Query(
+        None,
+        description="Preferred minimum partner height in cm",
+        ge=100,
+        le=250
+    ),
+    max_height_cm: Optional[int] = Query(
+        None,
+        description="Preferred maximum partner height in cm",
+        ge=100,
+        le=250
+    ),
+    branches: Optional[str] = Query(
+        None,
+        description="Comma-separated list of preferred branches (e.g. 'Phool,Jire')"
+    ),
 ):
     try:
+        branch_list = (
+            [b.strip() for b in branches.split(",") if b.strip()]
+            if branches
+            else None
+        )
         paginated_result = await profile_service.find_similar_profiles(
             profile_id=profile_id,
             page=page,
             limit=limit,
+            min_age=min_age,
+            max_age=max_age,
+            min_height_cm=min_height_cm,
+            max_height_cm=max_height_cm,
+            branches=branch_list,
         )
         return paginated_result
     except ValueError as val_err:

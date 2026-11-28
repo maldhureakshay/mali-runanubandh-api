@@ -1,5 +1,6 @@
 import logging
 import random
+import re
 from collections import defaultdict
 from typing import Optional, List, Tuple
 from datetime import datetime, timedelta
@@ -299,14 +300,81 @@ class ProfileService:
 
         return selected
 
+    @staticmethod
+    def _safe_replace_year(dt: datetime, new_year: int) -> datetime:
+        """Safely replaces the year on a datetime, handling Feb 29 leap-day edge cases."""
+        try:
+            return dt.replace(year=new_year)
+        except ValueError:
+            return dt.replace(year=new_year, month=2, day=28)
+
+    async def _resolve_partner_preferences(
+        self,
+        profile_id: str,
+        source_doc: dict,
+        min_age: Optional[int],
+        max_age: Optional[int],
+        min_height_cm: Optional[int],
+        max_height_cm: Optional[int],
+        branches: Optional[List[str]],
+    ) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int], List[str]]:
+        """
+        Resolves effective partner preferences by merging:
+        1. Explicit query parameters from the client request
+        2. Saved `partner_preferences` document in MongoDB (synced from Firestore subcollection)
+        """
+        saved_prefs: dict = source_doc.get("partner_preferences") or {}
+        if not saved_prefs and db_manager.db is not None:
+            try:
+                pref_doc = await db_manager.db["partner_preferences"].find_one(
+                    {"_id": profile_id}
+                )
+                if pref_doc:
+                    saved_prefs = pref_doc
+            except Exception as e:
+                logger.warning(f"Could not read partner_preferences collection for {profile_id}: {e}")
+
+        eff_min_age = min_age if min_age is not None else saved_prefs.get("min_age")
+        eff_max_age = max_age if max_age is not None else saved_prefs.get("max_age")
+        eff_min_height = (
+            min_height_cm if min_height_cm is not None else saved_prefs.get("min_height_cm")
+        )
+        eff_max_height = (
+            max_height_cm if max_height_cm is not None else saved_prefs.get("max_height_cm")
+        )
+
+        if branches is not None:
+            eff_branches = [b.strip() for b in branches if b and b.strip()]
+        else:
+            raw_branches = saved_prefs.get("branches") or []
+            eff_branches = (
+                [str(b).strip() for b in raw_branches if str(b).strip()]
+                if isinstance(raw_branches, list)
+                else []
+            )
+
+        return (
+            int(eff_min_age) if eff_min_age is not None else None,
+            int(eff_max_age) if eff_max_age is not None else None,
+            int(eff_min_height) if eff_min_height is not None else None,
+            int(eff_max_height) if eff_max_height is not None else None,
+            eff_branches,
+        )
+
     async def _build_daily_recommendations(
         self,
         profile_id: str,
+        cache_key: str,
+        min_age: Optional[int] = None,
+        max_age: Optional[int] = None,
+        min_height_cm: Optional[int] = None,
+        max_height_cm: Optional[int] = None,
+        branches: Optional[List[str]] = None,
     ) -> List[Tuple[str, int]]:
         """
         Runs the full compatibility pipeline (filters + scoring), then
         selects a diverse set of up to 20 profiles using score-bucket
-        sampling.  The result is cached for 24 hours.
+        sampling.  The result is cached for 24 hours under `cache_key`.
         """
         collection = db_manager.get_collection()
 
@@ -323,6 +391,30 @@ class ProfileService:
         if not source_gender:
             raise ValueError("Source profile does not have a gender specified.")
 
+        (
+            eff_min_age,
+            eff_max_age,
+            eff_min_height,
+            eff_max_height,
+            eff_branches,
+        ) = await self._resolve_partner_preferences(
+            profile_id=profile_id,
+            source_doc=source_doc,
+            min_age=min_age,
+            max_age=max_age,
+            min_height_cm=min_height_cm,
+            max_height_cm=max_height_cm,
+            branches=branches,
+        )
+
+        has_preferences = any([
+            eff_min_age is not None,
+            eff_max_age is not None,
+            eff_min_height is not None,
+            eff_max_height is not None,
+            bool(eff_branches),
+        ])
+
         # 2. Build hard-filter match stage
         match_filter: dict = {
             "active": True,
@@ -335,36 +427,88 @@ class ProfileService:
         else:
             match_filter["gender"] = {"$regex": "^male$", "$options": "i"}
 
-        # Height range filter
-        if source_height_cm is not None:
-            if source_gender == "male":
-                match_filter["height_cm"] = {
-                    "$gte": source_height_cm - 20,
-                    "$lte": source_height_cm,
-                }
-            else:
-                match_filter["height_cm"] = {
-                    "$gte": source_height_cm,
-                    "$lte": source_height_cm + 30,
-                }
-
-        # Birth date range filter
-        if source_birth_date is not None:
-            if isinstance(source_birth_date, str):
-                try:
-                    source_birth_date = datetime.fromisoformat(source_birth_date)
-                except (ValueError, TypeError):
-                    source_birth_date = None
+        if not has_preferences:
+            # --- No custom preferences found: use existing logic as-is ---
+            if source_height_cm is not None:
+                if source_gender == "male":
+                    match_filter["height_cm"] = {
+                        "$gte": source_height_cm - 20,
+                        "$lte": source_height_cm,
+                    }
+                else:
+                    match_filter["height_cm"] = {
+                        "$gte": source_height_cm,
+                        "$lte": source_height_cm + 30,
+                    }
 
             if source_birth_date is not None:
-                if source_gender == "male":
-                    date_lower = source_birth_date - timedelta(days=90)
-                    date_upper = source_birth_date.replace(year=source_birth_date.year + 6)
-                else:
-                    date_lower = source_birth_date.replace(year=source_birth_date.year - 6)
-                    date_upper = source_birth_date + timedelta(days=90)
+                if isinstance(source_birth_date, str):
+                    try:
+                        source_birth_date = datetime.fromisoformat(source_birth_date)
+                    except (ValueError, TypeError):
+                        source_birth_date = None
 
-                match_filter["birth_date"] = {"$gte": date_lower, "$lte": date_upper}
+                if source_birth_date is not None:
+                    if source_gender == "male":
+                        date_lower = source_birth_date - timedelta(days=90)
+                        date_upper = source_birth_date.replace(year=source_birth_date.year + 6)
+                    else:
+                        date_lower = source_birth_date.replace(year=source_birth_date.year - 6)
+                        date_upper = source_birth_date + timedelta(days=90)
+
+                    match_filter["birth_date"] = {"$gte": date_lower, "$lte": date_upper}
+        else:
+            # --- Custom partner preferences found: apply preference filters ---
+            if eff_min_height is not None or eff_max_height is not None:
+                height_cond: dict = {}
+                if eff_min_height is not None:
+                    height_cond["$gte"] = eff_min_height
+                if eff_max_height is not None:
+                    height_cond["$lte"] = eff_max_height
+                match_filter["height_cm"] = height_cond
+            elif source_height_cm is not None:
+                if source_gender == "male":
+                    match_filter["height_cm"] = {
+                        "$gte": source_height_cm - 20,
+                        "$lte": source_height_cm,
+                    }
+                else:
+                    match_filter["height_cm"] = {
+                        "$gte": source_height_cm,
+                        "$lte": source_height_cm + 30,
+                    }
+
+            if eff_min_age is not None or eff_max_age is not None:
+                now = datetime.utcnow()
+                birth_cond: dict = {}
+                if eff_max_age is not None:
+                    birth_cond["$gte"] = self._safe_replace_year(now, now.year - eff_max_age - 1)
+                if eff_min_age is not None:
+                    birth_cond["$lte"] = self._safe_replace_year(now, now.year - eff_min_age)
+                match_filter["birth_date"] = birth_cond
+            elif source_birth_date is not None:
+                if isinstance(source_birth_date, str):
+                    try:
+                        source_birth_date = datetime.fromisoformat(source_birth_date)
+                    except (ValueError, TypeError):
+                        source_birth_date = None
+
+                if source_birth_date is not None:
+                    if source_gender == "male":
+                        date_lower = source_birth_date - timedelta(days=90)
+                        date_upper = source_birth_date.replace(year=source_birth_date.year + 6)
+                    else:
+                        date_lower = source_birth_date.replace(year=source_birth_date.year - 6)
+                        date_upper = source_birth_date + timedelta(days=90)
+
+                    match_filter["birth_date"] = {"$gte": date_lower, "$lte": date_upper}
+
+            if eff_branches:
+                branch_patterns = [
+                    re.compile(f"^\\s*{re.escape(b)}\\s*$", re.IGNORECASE)
+                    for b in eff_branches
+                ]
+                match_filter["branch"] = {"$in": branch_patterns}
 
         # Marriage type match (case-insensitive, strip trailing spaces from raw data)
         if source_marriage_type:
@@ -378,12 +522,8 @@ class ProfileService:
 
         logger.info(
             f"Building daily recommendations — profile_id={profile_id}, "
-            f"gender={source_gender}, height_cm={source_height_cm}, "
-            f"education_category={source_doc.get('education_category')}, "
-            f"education_subcategory={source_doc.get('education_subcategory')}, "
-            f"job_category={source_doc.get('job_category')}, "
-            f"job_location={source_doc.get('job_location')}, "
-            f"tags={source_doc.get('tags')}, "
+            f"gender={source_gender}, eff_age=({eff_min_age}, {eff_max_age}), "
+            f"eff_height=({eff_min_height}, {eff_max_height}), eff_branches={eff_branches}, "
             f"marriage_type={source_marriage_type}"
         )
 
@@ -406,11 +546,11 @@ class ProfileService:
         # 5. Score-bucket random selection
         selected = self._select_diverse_profiles(all_candidates)
 
-        # 6. Cache the selected IDs for 24 hours
-        _daily_recommendations_cache[profile_id] = selected
+        # 6. Cache the selected IDs for 24 hours under the preference-aware cache_key
+        _daily_recommendations_cache[cache_key] = selected
         logger.info(
             f"Cached {len(selected)} daily recommendations for "
-            f"profile_id={profile_id}"
+            f"cache_key={cache_key}"
         )
 
         return selected
@@ -420,6 +560,11 @@ class ProfileService:
         profile_id: str,
         page: int = 1,
         limit: int = 10,
+        min_age: Optional[int] = None,
+        max_age: Optional[int] = None,
+        min_height_cm: Optional[int] = None,
+        max_height_cm: Optional[int] = None,
+        branches: Optional[List[str]] = None,
     ) -> PaginatedResponse[ProfileBase]:
         """
         Finds similar profiles for a given profile ID based on:
@@ -455,15 +600,33 @@ class ProfileService:
         collection = db_manager.get_collection()
         skip = (page - 1) * limit
 
+        branches_key = (
+            ",".join(sorted(b.strip().lower() for b in branches if b.strip()))
+            if branches
+            else ""
+        )
+        cache_key = (
+            f"{profile_id}|age:{min_age}-{max_age}"
+            f"|h:{min_height_cm}-{max_height_cm}|b:{branches_key}"
+        )
+
         # --- Resolve daily recommendation set (cached or freshly generated) ---
-        if profile_id in _daily_recommendations_cache:
-            recommendations = _daily_recommendations_cache[profile_id]
+        if cache_key in _daily_recommendations_cache:
+            recommendations = _daily_recommendations_cache[cache_key]
             logger.info(
-                f"Cache hit — daily recommendations for profile_id={profile_id}, "
+                f"Cache hit — daily recommendations for cache_key={cache_key}, "
                 f"page={page}, limit={limit}"
             )
         else:
-            recommendations = await self._build_daily_recommendations(profile_id)
+            recommendations = await self._build_daily_recommendations(
+                profile_id=profile_id,
+                cache_key=cache_key,
+                min_age=min_age,
+                max_age=max_age,
+                min_height_cm=min_height_cm,
+                max_height_cm=max_height_cm,
+                branches=branches,
+            )
 
         total = len(recommendations)
 
@@ -512,8 +675,12 @@ class ProfileService:
         Otherwise, the entire cache is cleared.
         """
         if profile_id:
-            if profile_id in _daily_recommendations_cache:
-                del _daily_recommendations_cache[profile_id]
+            keys_to_delete = [
+                k for k in _daily_recommendations_cache.keys()
+                if k == profile_id or str(k).startswith(f"{profile_id}|")
+            ]
+            for k in keys_to_delete:
+                del _daily_recommendations_cache[k]
             logger.info(f"Invalidated daily recommendations cache for profile_id={profile_id}")
         else:
             _daily_recommendations_cache.clear()

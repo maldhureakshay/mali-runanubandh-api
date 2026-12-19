@@ -94,15 +94,20 @@ class PostService:
             logger.warning("Pydantic validation failed during post creation: %s", e)
             raise ValidationException(message="Input validation failed for post.", data={"errors": e.errors()})
 
-        # For PROFILE_PHOTO_UPDATE: completely delete any earlier photo update post(s) for this profile
-        # so if a user updates photos multiple times on the same day, ONLY the latest post is kept.
-        if post_type == PostType.PROFILE_PHOTO_UPDATE and isinstance(metadata, ProfilePhotoUpdateMetadata):
-            await self.post_repo.hard_delete_photo_update_posts_by_profile(metadata.profileId)
-
         # Save to database
         # BaseRepository functions can accept standard mongo session if configured in future
         created_post = await self.post_repo.create_post(post)
         logger.info("Post created successfully with ID: %s by user: %s", created_post.id, author.userId)
+
+        # PROFILE_PHOTO_UPDATE: keep only the latest post per profile. Done after the new post
+        # is saved so a failed create never leaves the profile without its previous post.
+        if post_type == PostType.PROFILE_PHOTO_UPDATE and isinstance(metadata, ProfilePhotoUpdateMetadata):
+            try:
+                await self.post_repo.hard_delete_photo_update_posts_by_profile(
+                    metadata.profileId, exclude_post_id=created_post.id
+                )
+            except Exception as e:
+                logger.warning("Could not remove older photo update posts for %s: %s", metadata.profileId, e)
         if self.event_publisher:
             await self.event_publisher.publish(
                 EventType.POST_CREATED,

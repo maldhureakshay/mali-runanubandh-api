@@ -28,7 +28,9 @@ from app.core.dependencies import (
 from app.community.repositories.statistics import StatisticsRepository
 from app.community.routers.utils import (
     get_author_snapshot_from_firestore,
-    enrich_posts_with_profile_snapshots
+    enrich_posts_with_profile_snapshots,
+    verify_profile_ownership_and_eligibility,
+    select_verified_profile_images,
 )
 from app.core.exceptions import ForbiddenException
 from app.core.responses import APIResponse, success_response
@@ -62,26 +64,22 @@ async def create_post(
             )
             raise ForbiddenException(message="Announcement posts can only be created by ADMIN users.")
 
-    # Profile Photo Update Rules: only system-triggered Firebase token or ADMIN can create PROFILE_PHOTO_UPDATE
-    is_system_photo_trigger = bool(current_user.claims.get("systemPhotoUpdate")) or (ADMIN in current_user.roles)
-    if payload.type == PostType.PROFILE_PHOTO_UPDATE and not is_system_photo_trigger:
-        logger.warning(
-            "Authorization failure: User %s attempted to directly create PROFILE_PHOTO_UPDATE post.",
-            current_user.uid,
-        )
-        raise ForbiddenException(message="Profile photo update posts can only be created by the system.")
+    # Profile Photo Update Rules: verify standard Firebase token owns the profile and profile is active & verified
+    if payload.type == PostType.PROFILE_PHOTO_UPDATE:
+        if not isinstance(payload.metadata, ProfilePhotoUpdateMetadata):
+            raise ForbiddenException(message="Valid profile photo update metadata is required.")
+        profile_data = await verify_profile_ownership_and_eligibility(payload.metadata.profileId, current_user)
 
-    # Prevent regular client requests from self-approving posts at creation time
-    requested_status = payload.status
-    if requested_status == PostStatus.APPROVED and not (
-        ADMIN in current_user.roles
-        or (payload.type == PostType.PROFILE_PHOTO_UPDATE and is_system_photo_trigger)
-    ):
-        requested_status = PostStatus.PENDING_REVIEW
+        # Only publish images that are actually on this profile and have passed moderation,
+        # so a client calling the API directly cannot attach arbitrary URLs.
+        safe_images, target_keys = select_verified_profile_images(profile_data, payload.content.images)
+        if not target_keys:
+            raise ForbiddenException(message="None of the submitted images belong to this profile.")
+        payload.content = payload.content.model_copy(update={"images": safe_images})
+        payload.metadata = payload.metadata.model_copy(update={"targetImageKeys": target_keys})
 
-    # Build AuthorSnapshot (for PROFILE_PHOTO_UPDATE, reflect the specific updated matrimony profile)
-    if payload.type == PostType.PROFILE_PHOTO_UPDATE and isinstance(payload.metadata, ProfilePhotoUpdateMetadata):
-        primary_img = payload.content.images[0] if payload.content.images else None
+        requested_status = PostStatus.APPROVED
+        primary_img = safe_images[0] if safe_images else None
         author = AuthorSnapshot(
             userId=current_user.uid,
             profileId=payload.metadata.profileId,
@@ -93,6 +91,9 @@ async def create_post(
             paidMember=True,
         )
     else:
+        requested_status = payload.status
+        if requested_status == PostStatus.APPROVED and ADMIN not in current_user.roles:
+            requested_status = PostStatus.PENDING_REVIEW
         author = await get_author_snapshot_from_firestore(current_user)
 
     post = await post_service.create_post(
@@ -159,7 +160,10 @@ async def get_my_posts(
             
         serialized_posts.append(post_dict)
         
-    enriched_posts = await enrich_posts_with_profile_snapshots(serialized_posts)
+    enriched_posts = await enrich_posts_with_profile_snapshots(
+        serialized_posts,
+        hide_empty_photo_updates=True,
+    )
     
     final_responses = [
         PostResponse.model_validate(p).model_dump(mode="json") for p in enriched_posts
@@ -225,7 +229,10 @@ async def get_feed(
             
         serialized_posts.append(post_dict)
         
-    enriched_posts = await enrich_posts_with_profile_snapshots(serialized_posts)
+    enriched_posts = await enrich_posts_with_profile_snapshots(
+        serialized_posts,
+        hide_empty_photo_updates=True,
+    )
     
     final_responses = [
         PostResponse.model_validate(p).model_dump(mode="json") for p in enriched_posts
@@ -328,12 +335,13 @@ async def update_post(
         )
         raise ForbiddenException(message="You do not have permission to update this post.")
 
-    is_system_photo_trigger = bool(current_user.claims.get("systemPhotoUpdate")) or (ADMIN in current_user.roles)
+    # System-generated photo update posts can only be deleted by their owner, not edited
+    # (editing could attach images that were never on the profile).
+    if post.type == PostType.PROFILE_PHOTO_UPDATE and ADMIN not in current_user.roles:
+        raise ForbiddenException(message="Profile photo update posts cannot be edited.")
+
     requested_status = payload.status
-    if requested_status == PostStatus.APPROVED and not (
-        ADMIN in current_user.roles
-        or (post.type == PostType.PROFILE_PHOTO_UPDATE and is_system_photo_trigger)
-    ):
+    if requested_status == PostStatus.APPROVED and ADMIN not in current_user.roles:
         raise ForbiddenException(message="You do not have permission to directly approve this post.")
 
     updated_post = await post_service.update_post(

@@ -3,10 +3,100 @@ from fastapi.concurrency import run_in_threadpool
 from firebase_admin import firestore
 from app.community.models.post import AuthorSnapshot, ProfileSnapshot
 from app.community.enums import PostType
-from app.core.dependencies import AuthenticatedUser
+from app.core.dependencies import AuthenticatedUser, ADMIN
+from app.core.exceptions import ForbiddenException
 from database import db_manager
 
 logger = logging.getLogger(__name__)
+
+_UNSAFE_SUFFIX = "--unsafe"
+
+
+def extract_stable_image_key(url: str) -> str:
+    """Image URL without its download token / `--unsafe` marker (stable across token rotation)."""
+    if not isinstance(url, str):
+        return ""
+    clean = url.strip()
+    if clean.endswith(_UNSAFE_SUFFIX):
+        clean = clean[: -len(_UNSAFE_SUFFIX)]
+    q_idx = clean.find("?")
+    return clean[:q_idx] if q_idx != -1 else clean
+
+
+def _is_safe_image_url(url: str) -> bool:
+    return isinstance(url, str) and bool(url.strip()) and not url.strip().endswith(_UNSAFE_SUFFIX)
+
+
+def select_verified_profile_images(profile_data: dict, requested_urls: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Matches `requested_urls` against the profile's current `images` by stable storage key.
+
+    Returns `(safe_urls, target_keys)`:
+      - `target_keys`: keys of requested images that really are on the profile (any moderation state)
+      - `safe_urls`: current profile URLs for those keys that have passed moderation, in profile order
+
+    Images still pending moderation (`--unsafe`) are kept in `target_keys` only; feed
+    enrichment swaps in their URLs once moderation approves them.
+    """
+    requested_keys = {extract_stable_image_key(u) for u in requested_urls or []}
+    requested_keys.discard("")
+    profile_images = [u for u in (profile_data.get("images") or []) if isinstance(u, str)]
+
+    target_keys: list[str] = []
+    safe_urls: list[str] = []
+    for u in profile_images:
+        key = extract_stable_image_key(u)
+        if key in requested_keys and key not in target_keys:
+            target_keys.append(key)
+            if _is_safe_image_url(u):
+                safe_urls.append(u)
+    return safe_urls, target_keys
+
+
+def _fetch_profile_from_firestore(profile_id: str) -> dict:
+    try:
+        db = firestore.client()
+        doc = db.collection("profiles").document(profile_id).get()
+        if doc.exists:
+            return doc.to_dict() or {}
+    except Exception as e:
+        logger.error("Failed to fetch profile %s from Firestore: %s", profile_id, e)
+    return {}
+
+
+async def verify_profile_ownership_and_eligibility(
+    profile_id: str,
+    current_user: AuthenticatedUser,
+) -> dict:
+    """
+    Verifies using the authenticated user's Firebase UID that:
+      1. `profiles/{profile_id}` exists in Firestore (or MongoDB fallback).
+      2. `creator_id == current_user.uid` (unless ADMIN).
+      3. `active is True` and `is_verified is True`.
+    """
+    profile_data = await run_in_threadpool(_fetch_profile_from_firestore, profile_id)
+    if not profile_data:
+        try:
+            profiles_coll = db_manager.get_collection()
+            profile_data = await profiles_coll.find_one({"_id": profile_id}) or {}
+        except Exception:
+            profile_data = {}
+
+    if not profile_data:
+        raise ForbiddenException(message="Profile not found.")
+
+    creator_id = str(profile_data.get("creator_id") or "").strip()
+    if ADMIN not in current_user.roles and creator_id != current_user.uid:
+        raise ForbiddenException(
+            message="You can only create a photo update post for your own profile."
+        )
+
+    if profile_data.get("active") is not True or profile_data.get("is_verified") is not True:
+        raise ForbiddenException(
+            message="Only active and verified profiles can publish photo update posts."
+        )
+
+    return profile_data
 
 def _fetch_user_from_firestore(uid: str) -> dict:
     try:
@@ -79,28 +169,76 @@ async def get_profile_snapshot_from_mongo(profile_id: str) -> ProfileSnapshot:
         logger.error("Failed to fetch profile %s from MongoDB: %s", profile_id, e)
         return ProfileSnapshot(profileId=profile_id, fullName="Member")
 
-async def enrich_posts_with_profile_snapshots(posts_data: list[dict]) -> list[dict]:
+async def enrich_posts_with_profile_snapshots(
+    posts_data: list[dict],
+    hide_empty_photo_updates: bool = False,
+) -> list[dict]:
     """
-    Iterates through serialized post dictionaries and asynchronously resolves 
-    profile snapshots for MARRIAGE_SUCCESS posts.
+    Iterates through serialized post dictionaries and asynchronously resolves:
+      - profile snapshots for MARRIAGE_SUCCESS posts
+      - live token-rotated & SafeSearch-approved image URLs for PROFILE_PHOTO_UPDATE posts
     """
+    enriched: list[dict] = []
     for post in posts_data:
-        logger.info(f"Checking post {post.get('_id')} of type {post.get('type')}")
-        if post.get("type") == PostType.MARRIAGE_SUCCESS:
+        post_type = post.get("type")
+        if post_type == PostType.MARRIAGE_SUCCESS:
             metadata = post.get("metadata", {})
-            logger.info(f"Found metadata: {metadata}")
             if metadata:
                 p1_id = metadata.get("person1ProfileId")
                 p2_id = metadata.get("person2ProfileId")
-                
-                logger.info(f"p1: {p1_id}, p2: {p2_id}")
-                
                 if p1_id:
                     p1_snap = await get_profile_snapshot_from_mongo(p1_id)
-                    logger.info(f"p1_snap: {p1_snap}")
                     metadata["person1Snapshot"] = p1_snap.model_dump(mode="json")
                 if p2_id:
                     p2_snap = await get_profile_snapshot_from_mongo(p2_id)
-                    logger.info(f"p2_snap: {p2_snap}")
                     metadata["person2Snapshot"] = p2_snap.model_dump(mode="json")
-    return posts_data
+            enriched.append(post)
+
+        elif post_type == PostType.PROFILE_PHOTO_UPDATE:
+            metadata = post.get("metadata") or {}
+            profile_id = str(metadata.get("profileId") or "").strip()
+            profile_doc = None
+            if profile_id:
+                try:
+                    profiles_coll = db_manager.get_collection()
+                    profile_doc = await profiles_coll.find_one({"_id": profile_id})
+                except Exception as e:
+                    logger.warning("Could not enrich PROFILE_PHOTO_UPDATE %s from Mongo: %s", profile_id, e)
+
+            if profile_doc is not None:
+                if profile_doc.get("active") is not True or profile_doc.get("is_verified") is not True:
+                    if hide_empty_photo_updates:
+                        continue
+
+                live_images = profile_doc.get("images") or []
+                target_keys = set(metadata.get("targetImageKeys") or [])
+                if not target_keys:
+                    content_imgs = (post.get("content") or {}).get("images") or []
+                    target_keys = {extract_stable_image_key(u) for u in content_imgs if extract_stable_image_key(u)}
+
+                # Map live profile images by stable storage path so token rotations stay valid
+                resolved_safe_images = [
+                    u for u in live_images
+                    if _is_safe_image_url(u) and extract_stable_image_key(u) in target_keys
+                ]
+                any_known_in_profile = any(
+                    extract_stable_image_key(u) in target_keys for u in live_images
+                )
+
+                if any_known_in_profile:
+                    if not resolved_safe_images and hide_empty_photo_updates:
+                        # Currently undergoing SafeSearch token rotation (--unsafe) or flagged unsafe
+                        continue
+                    if isinstance(post.get("content"), dict) and resolved_safe_images:
+                        post["content"]["images"] = resolved_safe_images
+                    if isinstance(post.get("author"), dict) and resolved_safe_images:
+                        post["author"]["profileImage"] = resolved_safe_images[0]
+                elif live_images is not None and hide_empty_photo_updates:
+                    # User deleted all the new photos from their profile
+                    continue
+
+            enriched.append(post)
+        else:
+            enriched.append(post)
+
+    return enriched

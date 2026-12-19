@@ -417,7 +417,10 @@ class Post(BaseModel):
             if self.expiresAt is None:
                 self.expiresAt = base_created + timedelta(hours=24)
             if self.purgeAt is None:
-                self.purgeAt = self.expiresAt
+                # Physical TTL deletion runs after a buffer so the periodic purge job
+                # (every 30 min) can first cascade-delete comments/likes/reports;
+                # the TTL index is only a safety net.
+                self.purgeAt = self.expiresAt + timedelta(hours=2)
 
         # Set isPinned for announcements with HIGH priority
         if post_type == PostType.ANNOUNCEMENT and metadata is not None and isinstance(metadata, AnnouncementMetadata):

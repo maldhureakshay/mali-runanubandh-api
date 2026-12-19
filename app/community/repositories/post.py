@@ -7,7 +7,7 @@ and returning Pydantic models.
 
 from datetime import datetime, timezone
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -642,14 +642,20 @@ class PostRepository(BaseRepository):
         query_id = ObjectId(post_id) if ObjectId.is_valid(post_id) else post_id
         return await self._cascade_hard_delete_by_filter({"_id": query_id})
 
-    async def hard_delete_photo_update_posts_by_profile(self, profile_id: str) -> int:
+    async def hard_delete_photo_update_posts_by_profile(
+        self, profile_id: str, exclude_post_id: Optional[str] = None
+    ) -> int:
         """
-        Physically delete all existing PROFILE_PHOTO_UPDATE posts for a given profileId
-        so only the latest update post is kept.
+        Physically delete existing PROFILE_PHOTO_UPDATE posts for a given profileId
+        (except `exclude_post_id`, the newly created one) so only the latest is kept.
         """
         if not profile_id or not profile_id.strip():
             return 0
-        return await self._cascade_hard_delete_by_filter({"metadata.profileId": profile_id.strip()})
+        filter_query: Dict[str, Any] = {"metadata.profileId": profile_id.strip()}
+        if exclude_post_id:
+            exclude_id = ObjectId(exclude_post_id) if ObjectId.is_valid(exclude_post_id) else exclude_post_id
+            filter_query["_id"] = {"$ne": exclude_id}
+        return await self._cascade_hard_delete_by_filter(filter_query)
 
     async def purge_expired_photo_update_posts(self) -> int:
         """

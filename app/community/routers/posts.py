@@ -31,6 +31,8 @@ from app.community.routers.utils import (
     enrich_posts_with_profile_snapshots,
     verify_profile_ownership_and_eligibility,
     select_verified_profile_images,
+    extract_stable_image_key,
+    is_safe_image_url,
 )
 from app.core.exceptions import ForbiddenException
 from app.core.responses import APIResponse, success_response
@@ -75,8 +77,16 @@ async def create_post(
         safe_images, target_keys = select_verified_profile_images(profile_data, payload.content.images)
         if not target_keys:
             raise ForbiddenException(message="None of the submitted images belong to this profile.")
-        payload.content = payload.content.model_copy(update={"images": safe_images})
-        payload.metadata = payload.metadata.model_copy(update={"targetImageKeys": target_keys})
+        # Store the whole approved gallery (new photos first) so the post shows every photo.
+        other_safe_images = [
+            u for u in (profile_data.get("images") or [])
+            if isinstance(u, str) and u not in safe_images and is_safe_image_url(u)
+            and extract_stable_image_key(u) not in target_keys
+        ]
+        payload.content = payload.content.model_copy(update={"images": safe_images + other_safe_images})
+        payload.metadata = payload.metadata.model_copy(
+            update={"targetImageKeys": target_keys, "newImagesCount": len(safe_images)}
+        )
 
         requested_status = PostStatus.APPROVED
         primary_img = safe_images[0] if safe_images else None

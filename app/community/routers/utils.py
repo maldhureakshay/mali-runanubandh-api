@@ -23,7 +23,7 @@ def extract_stable_image_key(url: str) -> str:
     return clean[:q_idx] if q_idx != -1 else clean
 
 
-def _is_safe_image_url(url: str) -> bool:
+def is_safe_image_url(url: str) -> bool:
     return isinstance(url, str) and bool(url.strip()) and not url.strip().endswith(_UNSAFE_SUFFIX)
 
 
@@ -48,7 +48,7 @@ def select_verified_profile_images(profile_data: dict, requested_urls: list[str]
         key = extract_stable_image_key(u)
         if key in requested_keys and key not in target_keys:
             target_keys.append(key)
-            if _is_safe_image_url(u):
+            if is_safe_image_url(u):
                 safe_urls.append(u)
     return safe_urls, target_keys
 
@@ -219,7 +219,7 @@ async def enrich_posts_with_profile_snapshots(
                 # Map live profile images by stable storage path so token rotations stay valid
                 resolved_safe_images = [
                     u for u in live_images
-                    if _is_safe_image_url(u) and extract_stable_image_key(u) in target_keys
+                    if is_safe_image_url(u) and extract_stable_image_key(u) in target_keys
                 ]
                 any_known_in_profile = any(
                     extract_stable_image_key(u) in target_keys for u in live_images
@@ -230,7 +230,14 @@ async def enrich_posts_with_profile_snapshots(
                         # Currently undergoing SafeSearch token rotation (--unsafe) or flagged unsafe
                         continue
                     if isinstance(post.get("content"), dict) and resolved_safe_images:
-                        post["content"]["images"] = resolved_safe_images
+                        # Show the whole approved gallery: new photos first, then the rest.
+                        other_safe_images = [
+                            u for u in live_images
+                            if is_safe_image_url(u) and extract_stable_image_key(u) not in target_keys
+                        ]
+                        post["content"]["images"] = resolved_safe_images + other_safe_images
+                        if isinstance(post.get("metadata"), dict):
+                            post["metadata"]["newImagesCount"] = len(resolved_safe_images)
                     if isinstance(post.get("author"), dict) and resolved_safe_images:
                         post["author"]["profileImage"] = resolved_safe_images[0]
                 elif live_images is not None and hide_empty_photo_updates:

@@ -204,6 +204,11 @@ class ProfilePhotoUpdateMetadata(BaseModel):
         default_factory=list,
         description="Stable storage keys belonging to this latest photo update",
     )
+    newImagesCount: Optional[int] = Field(
+        None,
+        description="How many of content.images (the first N) are newly added; the rest are the "
+        "profile's other approved photos",
+    )
 
 
 class ProfileSnapshot(BaseModel):

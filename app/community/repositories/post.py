@@ -598,3 +598,71 @@ class PostRepository(BaseRepository):
             # We don't raise PostNotFound here, just return it so service can decide.
             pass
         return Post.model_validate(doc)
+
+    async def ensure_photo_update_ttl_index(self) -> None:
+        """
+        Ensure MongoDB TTL index on `purgeAt` (`expireAfterSeconds=0`) exists on `posts`
+        so expired PROFILE_PHOTO_UPDATE posts are physically deleted automatically.
+        """
+        try:
+            await self.collection.create_index(
+                [("purgeAt", 1)],
+                name="posts_purge_ttl_idx",
+                expireAfterSeconds=0,
+                background=True,
+            )
+        except Exception as e:
+            logger.warning("Could not ensure posts_purge_ttl_idx TTL index: %s", e)
+
+    async def _cascade_hard_delete_by_filter(self, filter_query: Dict[str, Any]) -> int:
+        """
+        Physically delete matching PROFILE_PHOTO_UPDATE posts and cascade deletion to
+        `comments`, `likes`, and `reports` referencing those post IDs.
+        """
+        scoped_filter = {**filter_query, "type": PostType.PROFILE_PHOTO_UPDATE.value}
+        cursor = self.collection.find(scoped_filter, {"_id": 1})
+        matching = await cursor.to_list(length=500)
+        if not matching:
+            return 0
+
+        raw_ids = [doc["_id"] for doc in matching]
+        str_ids = [str(doc["_id"]) for doc in matching]
+
+        await self.collection.delete_many({"_id": {"$in": raw_ids}})
+        await self.db["comments"].delete_many({"postId": {"$in": str_ids}})
+        await self.db["likes"].delete_many({"postId": {"$in": str_ids}})
+        await self.db["reports"].delete_many({"postId": {"$in": str_ids}})
+        logger.info("Physically deleted %d PROFILE_PHOTO_UPDATE post(s): %s", len(raw_ids), str_ids)
+        return len(raw_ids)
+
+    async def hard_delete_post_and_engagement(self, post_id: str) -> int:
+        """
+        Physically delete a single PROFILE_PHOTO_UPDATE post and its comments/likes/reports.
+        """
+        query_id = ObjectId(post_id) if ObjectId.is_valid(post_id) else post_id
+        return await self._cascade_hard_delete_by_filter({"_id": query_id})
+
+    async def hard_delete_photo_update_posts_by_profile(self, profile_id: str) -> int:
+        """
+        Physically delete all existing PROFILE_PHOTO_UPDATE posts for a given profileId
+        so only the latest update post is kept.
+        """
+        if not profile_id or not profile_id.strip():
+            return 0
+        return await self._cascade_hard_delete_by_filter({"metadata.profileId": profile_id.strip()})
+
+    async def purge_expired_photo_update_posts(self) -> int:
+        """
+        Physically delete any PROFILE_PHOTO_UPDATE posts past 24h (`expiresAt <= now` or `purgeAt <= now`)
+        or soft-deleted, along with their likes/comments/reports.
+        """
+        now = datetime.now(timezone.utc)
+        return await self._cascade_hard_delete_by_filter(
+            {
+                "$or": [
+                    {"expiresAt": {"$lte": now}},
+                    {"purgeAt": {"$lte": now}},
+                    {"moderation.status": PostStatus.DELETED.value},
+                ]
+            }
+        )

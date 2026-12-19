@@ -10,7 +10,7 @@ from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.community.enums import PostStatus, PostType, Visibility
-from app.community.models.post import AuthorSnapshot
+from app.community.models.post import AuthorSnapshot, ProfilePhotoUpdateMetadata
 from app.community.schemas.post import PostCreate, PostResponse, PostUpdate
 from app.community.services.post import PostService
 from app.community.services.like import LikeService
@@ -61,9 +61,39 @@ async def create_post(
                 current_user.roles
             )
             raise ForbiddenException(message="Announcement posts can only be created by ADMIN users.")
-            
-    # Fetch AuthorSnapshot from Firebase users collection
-    author = await get_author_snapshot_from_firestore(current_user)
+
+    # Profile Photo Update Rules: only system-triggered Firebase token or ADMIN can create PROFILE_PHOTO_UPDATE
+    is_system_photo_trigger = bool(current_user.claims.get("systemPhotoUpdate")) or (ADMIN in current_user.roles)
+    if payload.type == PostType.PROFILE_PHOTO_UPDATE and not is_system_photo_trigger:
+        logger.warning(
+            "Authorization failure: User %s attempted to directly create PROFILE_PHOTO_UPDATE post.",
+            current_user.uid,
+        )
+        raise ForbiddenException(message="Profile photo update posts can only be created by the system.")
+
+    # Prevent regular client requests from self-approving posts at creation time
+    requested_status = payload.status
+    if requested_status == PostStatus.APPROVED and not (
+        ADMIN in current_user.roles
+        or (payload.type == PostType.PROFILE_PHOTO_UPDATE and is_system_photo_trigger)
+    ):
+        requested_status = PostStatus.PENDING_REVIEW
+
+    # Build AuthorSnapshot (for PROFILE_PHOTO_UPDATE, reflect the specific updated matrimony profile)
+    if payload.type == PostType.PROFILE_PHOTO_UPDATE and isinstance(payload.metadata, ProfilePhotoUpdateMetadata):
+        primary_img = payload.content.images[0] if payload.content.images else None
+        author = AuthorSnapshot(
+            userId=current_user.uid,
+            profileId=payload.metadata.profileId,
+            fullName=payload.metadata.profileName or current_user.name or "Community Member",
+            profileImage=primary_img,
+            branch=payload.metadata.branch,
+            city=payload.metadata.city,
+            verified=True,
+            paidMember=True,
+        )
+    else:
+        author = await get_author_snapshot_from_firestore(current_user)
 
     post = await post_service.create_post(
         content=payload.content,
@@ -71,7 +101,7 @@ async def create_post(
         author=author,
         metadata=payload.metadata,
         visibility=payload.visibility,
-        status=payload.status
+        status=requested_status
     )
     
     response_data = PostResponse.model_validate(post.model_dump(by_alias=True))
@@ -298,12 +328,20 @@ async def update_post(
         )
         raise ForbiddenException(message="You do not have permission to update this post.")
 
+    is_system_photo_trigger = bool(current_user.claims.get("systemPhotoUpdate")) or (ADMIN in current_user.roles)
+    requested_status = payload.status
+    if requested_status == PostStatus.APPROVED and not (
+        ADMIN in current_user.roles
+        or (post.type == PostType.PROFILE_PHOTO_UPDATE and is_system_photo_trigger)
+    ):
+        raise ForbiddenException(message="You do not have permission to directly approve this post.")
+
     updated_post = await post_service.update_post(
         post_id=postId,
         content=payload.content,
         metadata=payload.metadata,
         visibility=payload.visibility,
-        status=payload.status
+        status=requested_status
     )
     
     response_data = PostResponse.model_validate(updated_post.model_dump(by_alias=True))

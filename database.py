@@ -151,6 +151,12 @@ class DatabaseManager:
                 name="posts_expires_idx",
                 background=True
             )
+            await posts_collection.create_index(
+                [("purgeAt", 1)],
+                name="posts_purge_ttl_idx",
+                expireAfterSeconds=0,
+                background=True
+            )
             
             try:
                 await posts_collection.drop_index("posts_type_status_pub_idx")

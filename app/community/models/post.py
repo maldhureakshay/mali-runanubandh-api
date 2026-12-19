@@ -6,7 +6,7 @@ Moderation, VisibilitySettings), metadata models, and validation logic.
 Includes recommended MongoDB indexes documented as comments.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from enum import Enum
 from typing import Any, List, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -187,6 +187,25 @@ class BirthdayMetadata(BaseModel):
     birthdayDate: datetime = Field(..., description="UTC timestamp of the birthday date")
 
 
+class ProfilePhotoUpdateMetadata(BaseModel):
+    """
+    Metadata schema specific to PROFILE_PHOTO_UPDATE type.
+    """
+    model_config = ConfigDict(frozen=True)
+
+    profileId: str = Field(..., description="Matrimony profile ID whose photos were updated")
+    profileName: str = Field("Community Member", description="Full name of the profile member")
+    gender: Optional[str] = Field(None, description="Gender of the profile member")
+    branch: Optional[str] = Field(None, description="Subcaste / community branch")
+    city: Optional[str] = Field(None, description="City or address summary")
+    education: Optional[str] = Field(None, description="Education qualification")
+    job: Optional[str] = Field(None, description="Occupation / job")
+    targetImageKeys: List[str] = Field(
+        default_factory=list,
+        description="Stable storage keys belonging to this latest photo update",
+    )
+
+
 class ProfileSnapshot(BaseModel):
     """
     Enriched profile snapshot for display purposes, usually populated at read-time.
@@ -256,6 +275,7 @@ PostMetadata = Union[
     AnnouncementMetadata,
     BirthdayMetadata,
     MarriageSuccessMetadata,
+    ProfilePhotoUpdateMetadata,
     None
 ]
 
@@ -296,6 +316,7 @@ class Post(BaseModel):
     updatedAt: datetime = Field(default_factory=datetime.utcnow, description="UTC timestamp of last update")
     publishedAt: Optional[datetime] = Field(None, description="UTC timestamp when the post was approved and published")
     expiresAt: Optional[datetime] = Field(None, description="UTC timestamp of post expiration")
+    purgeAt: Optional[datetime] = Field(None, description="UTC timestamp when MongoDB TTL index physically deletes the post")
     isPinned: bool = Field(False, description="Whether the post is pinned to the top of the feed")
 
 
@@ -360,7 +381,6 @@ class Post(BaseModel):
                 raise ValueError("birthdayDate is required for BIRTHDAY type.")
             
             # Calculate expiresAt: start of next calendar day in IST (UTC+5:30)
-            from datetime import timezone, timedelta
             ist = timezone(timedelta(hours=5, minutes=30))
             bdate = metadata.birthdayDate
             birthday_ist = bdate.astimezone(ist) if bdate.tzinfo else bdate.replace(tzinfo=timezone.utc).astimezone(ist)
@@ -379,6 +399,25 @@ class Post(BaseModel):
             self.expiresAt = self.createdAt.replace(tzinfo=timezone.utc) + timedelta(days=30) \
                 if self.createdAt.tzinfo is None \
                 else self.createdAt + timedelta(days=30)
+
+        # Profile photo update validation (auto-expires & physically purges after 24 hours)
+        elif post_type == PostType.PROFILE_PHOTO_UPDATE:
+            if not isinstance(metadata, ProfilePhotoUpdateMetadata):
+                raise ValueError(
+                    "metadata must conform to ProfilePhotoUpdateMetadata for PROFILE_PHOTO_UPDATE type."
+                )
+            if not metadata.profileId or not metadata.profileId.strip():
+                raise ValueError("profileId is required for PROFILE_PHOTO_UPDATE type.")
+
+            base_created = (
+                self.createdAt.replace(tzinfo=timezone.utc)
+                if self.createdAt.tzinfo is None
+                else self.createdAt
+            )
+            if self.expiresAt is None:
+                self.expiresAt = base_created + timedelta(hours=24)
+            if self.purgeAt is None:
+                self.purgeAt = self.expiresAt
 
         # Set isPinned for announcements with HIGH priority
         if post_type == PostType.ANNOUNCEMENT and metadata is not None and isinstance(metadata, AnnouncementMetadata):

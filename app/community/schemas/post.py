@@ -35,6 +35,8 @@ class PostCreate(BaseModel):
             raise ValueError("Birthday posts cannot be created by clients directly.")
         if self.type == PostType.MARRIAGE_SUCCESS:
             raise ValueError("Marriage success posts cannot be created by clients directly.")
+        if self.type == PostType.PROFILE_PHOTO_UPDATE:
+            raise ValueError("Profile photo update posts cannot be created by clients directly.")
         return self
 
 

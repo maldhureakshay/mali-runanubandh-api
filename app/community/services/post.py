@@ -11,7 +11,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import ValidationError
 
 from app.community.enums import PostStatus, PostType, Visibility
-from app.community.models.post import AuthorSnapshot, Content, Moderation, Post, PostMetadata, VisibilitySettings
+from app.community.models.post import (
+    AuthorSnapshot,
+    Content,
+    Moderation,
+    Post,
+    PostMetadata,
+    ProfilePhotoUpdateMetadata,
+    VisibilitySettings,
+)
 from app.community.repositories.post import PostRepository
 from app.community.repositories.exceptions import DocumentNotFoundException
 from app.community.services.exceptions import (
@@ -59,6 +67,17 @@ class PostService:
             session: Optional database session/transaction.
         """
         try:
+            now = datetime.now(timezone.utc)
+            initial_status = status or PostStatus.PENDING_REVIEW
+            moderation = Moderation(
+                status=initial_status,
+                submittedAt=now,
+                reviewedAt=now if initial_status == PostStatus.APPROVED else None,
+                reviewedBy="system" if initial_status == PostStatus.APPROVED else None,
+                approvalNotes="Auto-published on profile photo update"
+                if (post_type == PostType.PROFILE_PHOTO_UPDATE and initial_status == PostStatus.APPROVED)
+                else None,
+            )
             # Construct domain Post object (triggers automated validations)
             post = Post(
                 type=post_type,
@@ -66,13 +85,19 @@ class PostService:
                 content=content,
                 metadata=metadata,
                 visibility=visibility or VisibilitySettings(visibility=Visibility.PUBLIC),
-                moderation=Moderation(status=status or PostStatus.PENDING_REVIEW),
-                createdAt=datetime.now(timezone.utc),
-                updatedAt=datetime.now(timezone.utc)
+                moderation=moderation,
+                createdAt=now,
+                updatedAt=now,
+                publishedAt=now if initial_status == PostStatus.APPROVED else None,
             )
         except ValidationError as e:
             logger.warning("Pydantic validation failed during post creation: %s", e)
             raise ValidationException(message="Input validation failed for post.", data={"errors": e.errors()})
+
+        # For PROFILE_PHOTO_UPDATE: completely delete any earlier photo update post(s) for this profile
+        # so if a user updates photos multiple times on the same day, ONLY the latest post is kept.
+        if post_type == PostType.PROFILE_PHOTO_UPDATE and isinstance(metadata, ProfilePhotoUpdateMetadata):
+            await self.post_repo.hard_delete_photo_update_posts_by_profile(metadata.profileId)
 
         # Save to database
         # BaseRepository functions can accept standard mongo session if configured in future
@@ -105,12 +130,19 @@ class PostService:
         # Build changes dictionary
         if content is not None:
             update_dict["content"] = content.model_dump()
+            if post.type == PostType.PROFILE_PHOTO_UPDATE and content.images:
+                update_dict["author.profileImage"] = content.images[0]
         if metadata is not None:
             update_dict["metadata"] = metadata.model_dump()
         if visibility is not None:
             update_dict["visibility"] = visibility.model_dump()
         if status is not None:
             update_dict["moderation.status"] = status.value
+            if status == PostStatus.APPROVED and post.publishedAt is None:
+                now_utc = datetime.now(timezone.utc)
+                update_dict["publishedAt"] = now_utc
+                update_dict["moderation.reviewedAt"] = now_utc
+                update_dict["moderation.reviewedBy"] = "system"
 
         # Build modified post data to test validation rules
         merged_data = post.model_dump()
@@ -148,13 +180,17 @@ class PostService:
 
     async def delete_post(self, post_id: str, session: Any = None) -> bool:
         """
-        Soft delete post.
+        Soft delete post (or completely hard-delete for PROFILE_PHOTO_UPDATE posts).
         """
         try:
             # Validate post exists
             post = await self.get_post(post_id)
-            await self.post_repo.delete_post(post_id)
-            logger.info("Post %s soft deleted successfully.", post_id)
+            if post.type == PostType.PROFILE_PHOTO_UPDATE:
+                await self.post_repo.hard_delete_post_and_engagement(post_id)
+                logger.info("PROFILE_PHOTO_UPDATE post %s completely deleted.", post_id)
+            else:
+                await self.post_repo.delete_post(post_id)
+                logger.info("Post %s soft deleted successfully.", post_id)
             if self.event_publisher:
                 await self.event_publisher.publish(
                     EventType.POST_DELETED,

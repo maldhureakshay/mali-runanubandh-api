@@ -659,7 +659,7 @@ class PostRepository(BaseRepository):
 
     async def purge_expired_photo_update_posts(self) -> int:
         """
-        Physically delete any PROFILE_PHOTO_UPDATE posts past 24h (`expiresAt <= now` or `purgeAt <= now`)
+        Physically delete any expired PROFILE_PHOTO_UPDATE posts (`expiresAt <= now` or `purgeAt <= now`)
         or soft-deleted, along with their likes/comments/reports.
         """
         now = datetime.now(timezone.utc)

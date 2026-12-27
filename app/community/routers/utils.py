@@ -194,6 +194,23 @@ async def enrich_posts_with_profile_snapshots(
                     metadata["person2Snapshot"] = p2_snap.model_dump(mode="json")
             enriched.append(post)
 
+        elif post_type == PostType.BIRTHDAY:
+            # Show the profile's current approved gallery (token-rotation safe, excludes
+            # photos pending/failed moderation, includes photos added after generation).
+            metadata = post.get("metadata") or {}
+            profile_id = str(metadata.get("profileId") or "").strip()
+            if profile_id and isinstance(post.get("content"), dict):
+                try:
+                    profile_doc = await db_manager.get_collection().find_one({"_id": profile_id}, {"images": 1})
+                except Exception as e:
+                    profile_doc = None
+                    logger.warning("Could not enrich BIRTHDAY images for %s: %s", profile_id, e)
+                if profile_doc is not None:
+                    live_safe = [u for u in (profile_doc.get("images") or []) if is_safe_image_url(u)]
+                    if live_safe:
+                        post["content"]["images"] = live_safe
+            enriched.append(post)
+
         elif post_type == PostType.PROFILE_PHOTO_UPDATE:
             metadata = post.get("metadata") or {}
             profile_id = str(metadata.get("profileId") or "").strip()

@@ -6,10 +6,14 @@ Firebase authentication validators, and role-based access controllers.
 """
 
 import logging
+import os
 from typing import Any, AsyncGenerator, Dict, List, Optional
-from fastapi import Depends
+from fastapi import Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from firebase_admin import auth as firebase_auth
+from google.auth.transport import requests as google_auth_requests
+from google.oauth2 import id_token as google_id_token
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field
 
@@ -47,11 +51,61 @@ async def get_db() -> AsyncGenerator[AsyncIOMotorDatabase, None]:
     yield db_manager.get_database()
 
 
+_OIDC_AUDIENCE_PREFIX = "https://mali-runanubandh-internal/act-as/"
+_ALLOWED_GCP_SERVICE_ACCOUNTS = {
+    "1058215215310-compute@developer.gserviceaccount.com",
+    "mali-runanubandh@appspot.gserviceaccount.com",
+}
+if os.getenv("ALLOWED_GCP_SERVICE_ACCOUNT"):
+    _ALLOWED_GCP_SERVICE_ACCOUNTS.add(os.getenv("ALLOWED_GCP_SERVICE_ACCOUNT", "").strip())
+
+_google_cert_request = google_auth_requests.Request()
+
+
+async def _verify_gcp_oidc_on_behalf_token(token: str, on_behalf_uid: str) -> bool:
+    """
+    Cryptographically verifies a Google-signed RS256 OIDC Identity Token minted by the
+    Cloud Functions metadata server, ensuring:
+      1. Signature & expiry are valid against Google's public OIDC certificates.
+      2. `aud` exactly matches `https://mali-runanubandh-internal/act-as/<on_behalf_uid>`
+         (binding the JWT to that single target UID so the header cannot be tampered with).
+      3. `email` belongs strictly to this Firebase/GCP project's Cloud Functions service account.
+    """
+    if not token or not on_behalf_uid:
+        return False
+
+    expected_audience = f"{_OIDC_AUDIENCE_PREFIX}{on_behalf_uid}"
+    try:
+        claims = await run_in_threadpool(
+            google_id_token.verify_oauth2_token,
+            token,
+            _google_cert_request,
+            expected_audience,
+        )
+    except Exception as e:
+        logger.warning("Google OIDC verification failed for uid=%s: %s", on_behalf_uid, e)
+        return False
+
+    issuer = claims.get("iss")
+    email = str(claims.get("email") or "").strip()
+    email_verified = claims.get("email_verified") is True
+
+    if issuer not in ("https://accounts.google.com", "accounts.google.com"):
+        return False
+    if not email_verified or email not in _ALLOWED_GCP_SERVICE_ACCOUNTS:
+        logger.warning("Rejected OIDC token from unauthorized service account: %s", email)
+        return False
+    return True
+
+
 async def get_current_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme)
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme),
+    request: Request = None,
 ) -> AuthenticatedUser:
     """
-    Dependency to authenticate requests using Firebase ID Tokens.
+    Dependency to authenticate requests using Firebase ID Tokens
+    (or Google-signed OIDC service-account tokens from Cloud Functions scoped strictly to
+    `/api/v1/community/posts` photo-update operations).
     
     Verifies Bearer token, decodes it, and returns an AuthenticatedUser model.
     """
@@ -60,6 +114,38 @@ async def get_current_user(
         raise UnauthorizedException(message="Missing authentication credentials.")
         
     token = credentials.credentials
+
+    # Support cryptographically verified GCP Cloud Function OIDC tokens acting on behalf of a user
+    on_behalf_uid = (
+        request.headers.get("X-On-Behalf-Of-Uid", "").strip()
+        if request is not None
+        else ""
+    )
+    if on_behalf_uid:
+        request_path = request.url.path if request is not None else ""
+        if not request_path.startswith("/api/v1/community/posts"):
+            logger.warning(
+                "Blocked X-On-Behalf-Of-Uid request outside community posts path: %s",
+                request_path,
+            )
+            raise ForbiddenException(message="On-behalf service tokens are restricted to community posts.")
+
+        if await _verify_gcp_oidc_on_behalf_token(token, on_behalf_uid):
+            logger.info(
+                "Authentication success: Verified GCP OIDC service token acting on behalf of user %s",
+                on_behalf_uid,
+            )
+            return AuthenticatedUser(
+                uid=on_behalf_uid,
+                roles=[USER],
+                claims={
+                    "uid": on_behalf_uid,
+                    "systemPhotoUpdate": True,
+                    "internalPhotoService": True,
+                },
+            )
+        raise UnauthorizedException(message="Invalid Google OIDC service credentials.")
+
     try:
         # Verify the Firebase token
         decoded_token = firebase_auth.verify_id_token(token)
@@ -109,7 +195,8 @@ async def get_current_user(
 
 
 async def get_current_user_optional(
-    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme)
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme),
+    request: Request = None,
 ) -> Optional[AuthenticatedUser]:
     """
     Optional dependency to authenticate requests using Firebase ID Tokens.
@@ -118,7 +205,7 @@ async def get_current_user_optional(
     if not credentials:
         return None
     try:
-        return await get_current_user(credentials)
+        return await get_current_user(credentials, request)
     except Exception:
         return None
 

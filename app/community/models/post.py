@@ -13,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.community.enums import PostStatus, PostType, Visibility
 
+# How long a PROFILE_PHOTO_UPDATE post stays in the feed.
+PHOTO_UPDATE_LIFETIME = timedelta(hours=72)
+
 # =====================================================================
 # MongoDB Recommended Indexes for Posts Collection
 # =====================================================================
@@ -405,7 +408,7 @@ class Post(BaseModel):
                 if self.createdAt.tzinfo is None \
                 else self.createdAt + timedelta(days=30)
 
-        # Profile photo update validation (auto-expires & physically purges after 24 hours)
+        # Profile photo update validation (auto-expires & physically purges after PHOTO_UPDATE_LIFETIME)
         elif post_type == PostType.PROFILE_PHOTO_UPDATE:
             if not isinstance(metadata, ProfilePhotoUpdateMetadata):
                 raise ValueError(
@@ -420,7 +423,7 @@ class Post(BaseModel):
                 else self.createdAt
             )
             if self.expiresAt is None:
-                self.expiresAt = base_created + timedelta(hours=24)
+                self.expiresAt = base_created + PHOTO_UPDATE_LIFETIME
             if self.purgeAt is None:
                 # Physical TTL deletion runs after a buffer so the periodic purge job
                 # (every 30 min) can first cascade-delete comments/likes/reports;

@@ -50,15 +50,20 @@ async def lifespan(app: FastAPI):
         birthday_service = BirthdayPostService(post_repo)
         asyncio.create_task(birthday_service.generate_birthday_posts())
 
-        async def _periodic_photo_update_purge_loop() -> None:
+        async def _periodic_post_purge_loop() -> None:
+            purges = (
+                post_repo.purge_expired_photo_update_posts,
+                post_repo.purge_expired_birthday_posts,
+            )
             while True:
-                try:
-                    await post_repo.purge_expired_photo_update_posts()
-                except Exception as purge_err:
-                    logger.warning("Periodic photo-update post purge error: %s", purge_err)
+                for purge in purges:
+                    try:
+                        await purge()
+                    except Exception as purge_err:
+                        logger.warning("Periodic post purge error (%s): %s", purge.__name__, purge_err)
                 await asyncio.sleep(1800)  # every 30 minutes
 
-        photo_purge_task = asyncio.create_task(_periodic_photo_update_purge_loop())
+        post_purge_task = asyncio.create_task(_periodic_post_purge_loop())
         
         # Initialize Firebase Admin SDK
         from app.core.firebase import initialize_firebase
@@ -74,7 +79,7 @@ async def lifespan(app: FastAPI):
 
     # Shutdown sequence
     logger.info("Releasing application resources...")
-    photo_purge_task.cancel()
+    post_purge_task.cancel()
     # Stop background job runner
     await job_runner.stop()
     db_manager.disconnect()

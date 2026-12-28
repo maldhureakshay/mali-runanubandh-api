@@ -614,12 +614,16 @@ class PostRepository(BaseRepository):
         except Exception as e:
             logger.warning("Could not ensure posts_purge_ttl_idx TTL index: %s", e)
 
-    async def _cascade_hard_delete_by_filter(self, filter_query: Dict[str, Any]) -> int:
+    async def _cascade_hard_delete_by_filter(
+        self,
+        filter_query: Dict[str, Any],
+        post_type: PostType = PostType.PROFILE_PHOTO_UPDATE,
+    ) -> int:
         """
-        Physically delete matching PROFILE_PHOTO_UPDATE posts and cascade deletion to
+        Physically delete matching posts of `post_type` and cascade deletion to
         `comments`, `likes`, and `reports` referencing those post IDs.
         """
-        scoped_filter = {**filter_query, "type": PostType.PROFILE_PHOTO_UPDATE.value}
+        scoped_filter = {**filter_query, "type": post_type.value}
         cursor = self.collection.find(scoped_filter, {"_id": 1})
         matching = await cursor.to_list(length=500)
         if not matching:
@@ -632,7 +636,7 @@ class PostRepository(BaseRepository):
         await self.db["comments"].delete_many({"postId": {"$in": str_ids}})
         await self.db["likes"].delete_many({"postId": {"$in": str_ids}})
         await self.db["reports"].delete_many({"postId": {"$in": str_ids}})
-        logger.info("Physically deleted %d PROFILE_PHOTO_UPDATE post(s): %s", len(raw_ids), str_ids)
+        logger.info("Physically deleted %d %s post(s): %s", len(raw_ids), post_type.value, str_ids)
         return len(raw_ids)
 
     async def hard_delete_post_and_engagement(self, post_id: str) -> int:
@@ -671,4 +675,17 @@ class PostRepository(BaseRepository):
                     {"moderation.status": PostStatus.DELETED.value},
                 ]
             }
+        )
+
+    async def purge_expired_birthday_posts(self) -> int:
+        """
+        Physically delete BIRTHDAY posts once the birthday is over (`expiresAt <= now`),
+        along with their likes/comments/reports.
+
+        A birthday post removed by an admin on the day itself stays soft-deleted until it
+        expires. Its document stops BirthdayPostService from creating the same post again.
+        """
+        return await self._cascade_hard_delete_by_filter(
+            {"expiresAt": {"$lte": datetime.now(timezone.utc)}},
+            post_type=PostType.BIRTHDAY,
         )
